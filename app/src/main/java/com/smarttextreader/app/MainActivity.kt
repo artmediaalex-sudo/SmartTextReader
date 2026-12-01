@@ -90,7 +90,7 @@ class MainActivity : AppCompatActivity() {
         targetLang = prefs.getString("target_language", "ru") ?: "ru"
         speed = prefs.getInt("speed", 5).coerceIn(0, 15)
         roiW = prefs.getInt("roi_w", 90).coerceIn(40, 100)
-        roiH = prefs.getInt("roi_h", 48).coerceIn(20, 90)
+        roiH = prefs.getInt("roi_h", 75).coerceIn(20, 90)
         roiX = prefs.getInt("roi_x", 50).coerceIn(0, 100)
         roiY = prefs.getInt("roi_y", 50).coerceIn(0, 100)
         interval = prefs.getInt("interval", 8).coerceIn(3, 20)
@@ -132,6 +132,16 @@ class MainActivity : AppCompatActivity() {
         root.addView(Button(this).apply {
             text = "ПРОВЕРИТЬ ГОЛОС"
             setOnClickListener { testVoice() }
+        }, LinearLayout.LayoutParams(-1, dp(48)))
+        root.addView(Button(this).apply {
+            text = "УСТАНОВИТЬ ГОЛОСА ANDROID"
+            setOnClickListener {
+                try {
+                    startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+                } catch (e: Exception) {
+                    status.text = "Не удалось открыть установку голосов Android: ${e.localizedMessage}"
+                }
+            }
         }, LinearLayout.LayoutParams(-1, dp(48)))
 
         root.addView(label("Язык распознавания"))
@@ -267,7 +277,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val voice = voiceList.getOrNull(voiceSpinner.selectedItemPosition)
-        if (voice != null) engine.voice = voice
+        if (voice != null) {
+            engine.voice = voice
+        } else {
+            val locale = when (targetLang) {
+                "uk" -> java.util.Locale("uk", "UA")
+                "en" -> java.util.Locale.US
+                else -> java.util.Locale("ru", "RU")
+            }
+            val languageStatus = engine.setLanguage(locale)
+            if (languageStatus < TextToSpeech.LANG_AVAILABLE) {
+                status.text = "Для выбранного языка нет голосовых данных. Нажмите «Установить голоса Android»."
+                return
+            }
+        }
         engine.setAudioAttributes(AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
@@ -275,7 +298,7 @@ class MainActivity : AppCompatActivity() {
         val result = engine.speak("Проверка звука. Smart Text Reader готов читать перевод.", TextToSpeech.QUEUE_FLUSH, Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }, "smart-reader-test")
-        status.text = if (result == TextToSpeech.SUCCESS) "Проверяю выбранный голос. Если звука нет, проверьте громкость мультимедиа." else "Android не смог запустить озвучивание. Проверьте Text-to-Speech."
+        status.text = if (result == TextToSpeech.SUCCESS) "Команда проверки отправлена голосовому движку." else "Android не смог запустить озвучивание. Проверьте Text-to-Speech."
     }
 
     private fun toggleService() {
