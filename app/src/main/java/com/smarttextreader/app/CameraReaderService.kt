@@ -57,11 +57,13 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         const val EXTRA_VOICE = "voice_name"
         @Volatile var previewSurfaceProvider: Preview.SurfaceProvider? = null
         @Volatile var translationListener: ((String) -> Unit)? = null
+        @Volatile var statusListener: ((String) -> Unit)? = null
         private const val CHANNEL = "smart_reader"
         private const val NOTIFICATION = 7412
     }
 
-    private val executor = Executors.newSingleThreadExecutor()
+    private val setupExecutor = Executors.newSingleThreadExecutor()
+    private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val active = AtomicBoolean(false)
     private val queue = ArrayDeque<String>()
@@ -118,7 +120,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         getSharedPreferences("reader_settings", MODE_PRIVATE).edit().putBoolean("service_active", true).apply()
         if (active.compareAndSet(false, true)) {
             acquireWakeLock()
-            executor.execute { prepareOcr() }
+            setupExecutor.execute { prepareOcr() }
         }
         return Service.START_NOT_STICKY
     }
@@ -156,30 +158,65 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
 
     private fun prepareOcr() {
         try {
-            notify("Загружаю языковые модели распознавания…")
+            notify("Этап 1/3: загружаю модели распознавания. Первый запуск может занять несколько минут…")
             val dir = File(filesDir, "tesseract")
             val data = File(dir, "tessdata")
             if (!data.exists() && !data.mkdirs()) error("Не удалось создать каталог OCR")
             lang.split("+").forEach { code ->
                 val model = File(data, "$code.traineddata")
                 if (!model.exists() || model.length() < 100_000L) {
+                    notify("Загружаю OCR-модель: $code…")
+                    val tempModel = File(data, "$code.traineddata.download")
                     val connection = URL("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$code.traineddata")
                         .openConnection() as HttpURLConnection
-                    connection.connectTimeout = 20000
-                    connection.readTimeout = 60000
+                    connection.connectTimeout = 30000
+                    connection.readTimeout = 90000
                     try {
-                        connection.inputStream.use { input -> model.outputStream().use { output -> input.copyTo(output) } }
-                    } finally { connection.disconnect() }
+                        connection.connect()
+                        if (connection.responseCode !in 200..299) error("Не удалось загрузить OCR-модель $code: HTTP ${connection.responseCode}")
+                        connection.inputStream.use { input -> tempModel.outputStream().use { output -> input.copyTo(output) } }
+                        if (tempModel.length() < 100_000L) error("OCR-модель $code загрузилась не полностью")
+                        if (model.exists()) model.delete()
+                        if (!tempModel.renameTo(model)) error("Не удалось сохранить OCR-модель $code")
+                    } finally { connection.disconnect(); if (tempModel.exists()) tempModel.delete() }
                 }
             }
             val api = TessBaseAPI()
             if (!api.init(dir.absolutePath, lang)) error("OCR не смог загрузить языки")
             tess = api
-            notify("Распознавание готово. Подключаю перевод…")
+            notify("Этап 2/3: OCR готов. Загружаю модели перевода…")
+            prepareTranslationModels()
+            notify("Этап 3/3: языковые модели готовы. Запускаю камеру…")
             startCamera()
         } catch (e: Exception) {
             notify("Ошибка OCR: " + (e.localizedMessage ?: "проверьте интернет"))
             stopSelf()
+        }
+    }
+
+    private fun prepareTranslationModels() {
+        val target = when (targetLanguage) {
+            "uk" -> TranslateLanguage.UKRAINIAN
+            "en" -> TranslateLanguage.ENGLISH
+            else -> TranslateLanguage.RUSSIAN
+        }
+        val sources = when (lang) {
+            "ukr" -> listOf(TranslateLanguage.UKRAINIAN)
+            "rus" -> listOf(TranslateLanguage.RUSSIAN)
+            "eng" -> listOf(TranslateLanguage.ENGLISH)
+            else -> listOf(TranslateLanguage.UKRAINIAN, TranslateLanguage.RUSSIAN, TranslateLanguage.ENGLISH)
+        }.filter { it != target }
+        sources.forEach { source ->
+            notify("Загружаю модель перевода: $source → $target…")
+            val translator = Translation.getClient(
+                TranslatorOptions.Builder().setSourceLanguage(source).setTargetLanguage(target).build()
+            )
+            try {
+                com.google.android.gms.tasks.Tasks.await(
+                    translator.downloadModelIfNeeded(DownloadConditions.Builder().build()),
+                    3, java.util.concurrent.TimeUnit.MINUTES
+                )
+            } finally { translator.close() }
         }
     }
 
@@ -191,7 +228,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
-                analysis.setAnalyzer(executor) { analyze(it) }
+                analysis.setAnalyzer(cameraExecutor) { analyze(it) }
                 val previewUseCase = Preview.Builder().build()
                 val surface = previewSurfaceProvider
                 if (surface != null) previewUseCase.setSurfaceProvider(surface)
@@ -271,44 +308,44 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         identifier.identifyLanguage(sourceText)
             .addOnSuccessListener { detected ->
                 if (generation != translationGeneration) return@addOnSuccessListener
-                val sourceLanguage = TranslateLanguage.fromLanguageTag(detected)
+                val detectedLanguage = TranslateLanguage.fromLanguageTag(detected)
                 val target = when (targetLanguage) {
                     "uk" -> TranslateLanguage.UKRAINIAN
                     "en" -> TranslateLanguage.ENGLISH
                     else -> TranslateLanguage.RUSSIAN
                 }
-                if (sourceLanguage == null) {
-                    notify("Не удалось определить язык текста. Попробуйте выбрать язык распознавания вручную.")
-                    return@addOnSuccessListener
+                val fallbackSource = when (lang) {
+                    "ukr" -> TranslateLanguage.UKRAINIAN
+                    "rus" -> TranslateLanguage.RUSSIAN
+                    "eng" -> TranslateLanguage.ENGLISH
+                    else -> listOf(TranslateLanguage.UKRAINIAN, TranslateLanguage.RUSSIAN, TranslateLanguage.ENGLISH)
+                        .first { it != target }
                 }
+                val sourceLanguage = detectedLanguage ?: fallbackSource
                 if (sourceLanguage == target) {
                     publishTranslation(sourceText, generation)
                     return@addOnSuccessListener
                 }
-                val options = TranslatorOptions.Builder()
-                    .setSourceLanguage(sourceLanguage)
-                    .setTargetLanguage(target)
-                    .build()
-                val translator = Translation.getClient(options)
-                notify("Перевожу на " + when (targetLanguage) { "uk" -> "украинский"; "en" -> "английский"; else -> "русский" } + "…")
-                translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                    .continueWithTask { task ->
-                        if (!task.isSuccessful) throw task.exception ?: IllegalStateException("Не удалось загрузить языковую модель")
-                        translator.translate(sourceText)
-                    }
-                    .addOnSuccessListener { translated ->
-                        publishTranslation(translated, generation)
-                        translator.close()
-                    }
-                    .addOnFailureListener { error ->
-                        translator.close()
-                        if (generation == translationGeneration) {
-                            notify("Ошибка перевода: " + (error.localizedMessage ?: "проверьте интернет"))
-                        }
-                    }
+                translateWithSource(sourceText, sourceLanguage, target, generation)
             }
             .addOnFailureListener { error ->
                 if (generation == translationGeneration) notify("Не удалось определить язык: " + (error.localizedMessage ?: "ошибка"))
+            }
+    }
+
+    private fun translateWithSource(sourceText: String, sourceLanguage: String, target: String, generation: Int) {
+        val translator = Translation.getClient(
+            TranslatorOptions.Builder().setSourceLanguage(sourceLanguage).setTargetLanguage(target).build()
+        )
+        notify("Перевожу распознанный текст…")
+        translator.translate(sourceText)
+            .addOnSuccessListener { translated ->
+                publishTranslation(translated, generation)
+                translator.close()
+            }
+            .addOnFailureListener { error ->
+                translator.close()
+                if (generation == translationGeneration) notify("Ошибка перевода: " + (error.localizedMessage ?: "не удалось перевести текст"))
             }
     }
 
@@ -405,6 +442,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
 
     private fun notify(message: String) {
         main.post {
+            statusListener?.invoke(message)
             val n = NotificationCompat.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentTitle("Smart Text Reader")
@@ -428,6 +466,13 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         active.set(false)
         translationGeneration++
+        cameraExecutor.shutdown()
+        setupExecutor.shutdown()
+        try { tess?.end() } catch (_: Exception) {}
+        tess = null
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
         try { camera?.unbindAll() } catch (_: Exception) {}
         try { tess?.recycle() } catch (_: Exception) {}
         try { languageIdentifier?.close() } catch (_: Exception) {}
