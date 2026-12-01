@@ -474,12 +474,10 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         tts?.shutdown()
         tts = null
         try { camera?.unbindAll() } catch (_: Exception) {}
-        try { tess?.recycle() } catch (_: Exception) {}
         try { languageIdentifier?.close() } catch (_: Exception) {}
-        tts?.stop()
-        tts?.shutdown()
+        languageIdentifier = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
-        executor.shutdownNow()
+        wakeLock = null
         getSharedPreferences("reader_settings", MODE_PRIVATE).edit().putBoolean("service_active", false).apply()
         super.onDestroy()
     }
