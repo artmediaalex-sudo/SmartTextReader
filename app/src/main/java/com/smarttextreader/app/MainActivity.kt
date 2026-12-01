@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.media.AudioAttributes
+import android.speech.tts.TextToSpeech
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -17,6 +19,7 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
     private lateinit var preview: PreviewView
@@ -34,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private var roiY = 50
     private var interval = 8
     private var stable = 2
+    private var testTts: TextToSpeech? = null
 
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) bindPreview() else status.text = "Нужен доступ к камере"
@@ -96,6 +100,11 @@ class MainActivity : AppCompatActivity() {
         toggle = Button(this).apply { text = "НАЧАТЬ ЧТЕНИЕ"; setOnClickListener { toggleService() } }
         root.addView(toggle, LinearLayout.LayoutParams(-1, dp(52)))
 
+        root.addView(Button(this).apply {
+            text = "ПРОВЕРИТЬ ГОЛОС"
+            setOnClickListener { testVoice() }
+        }, LinearLayout.LayoutParams(-1, dp(48)))
+
         root.addView(label("Язык распознавания"))
         val spinner = Spinner(this)
         spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
@@ -150,6 +159,46 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         })
+    }
+
+    private fun testVoice() {
+        status.text = "Проверяю голосовой движок Android…"
+        val speakTest: (TextToSpeech) -> Unit = { engine ->
+            engine.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            val preferred = when (lang) {
+                1 -> Locale("uk", "UA")
+                2 -> Locale("ru", "RU")
+                3 -> Locale.US
+                else -> Locale.getDefault()
+            }
+            var languageResult = engine.setLanguage(preferred)
+            if (languageResult < TextToSpeech.LANG_AVAILABLE) languageResult = engine.setLanguage(Locale("ru", "RU"))
+            if (languageResult < TextToSpeech.LANG_AVAILABLE) languageResult = engine.setLanguage(Locale.US)
+            if (languageResult < TextToSpeech.LANG_AVAILABLE) {
+                status.text = "Голос для русского/украинского/английского не установлен. Откройте настройки Text-to-Speech Android и загрузите голос."
+                return@speakTest
+            }
+            engine.setSpeechRate(0.9f)
+            val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+            val result = engine.speak("Проверка звука. Smart Text Reader готов читать текст.", TextToSpeech.QUEUE_FLUSH, params, "smart-reader-test")
+            status.text = if (result == TextToSpeech.SUCCESS) "Голосовой движок запущен. Если звука нет, проверьте громкость мультимедиа." else "Android не смог запустить озвучивание. Проверьте настройки Text-to-Speech."
+        }
+        if (testTts != null) {
+            speakTest(testTts!!)
+        } else {
+            testTts = TextToSpeech(this) { result ->
+                runOnUiThread {
+                    val engine = testTts
+                    if (result == TextToSpeech.SUCCESS && engine != null) speakTest(engine)
+                    else status.text = "Не удалось запустить движок озвучивания Android."
+                }
+            }
+        }
     }
 
     private fun toggleService() {
@@ -229,6 +278,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (!reading) provider?.unbindAll()
+        testTts?.stop()
+        testTts?.shutdown()
+        testTts = null
         super.onDestroy()
     }
 
