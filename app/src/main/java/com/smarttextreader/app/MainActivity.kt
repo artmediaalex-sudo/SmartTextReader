@@ -155,6 +155,7 @@ class MainActivity : AppCompatActivity() {
     private fun toggleService() {
         if (reading) {
             stopService(Intent(this, CameraReaderService::class.java).setAction(CameraReaderService.ACTION_STOP))
+            CameraReaderService.previewSurfaceProvider = null
             reading = false
             prefs.edit().putBoolean("service_active", false).apply()
             updateButton()
@@ -167,6 +168,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         try {
+            // The service takes over the camera but keeps this PreviewView surface alive.
+            CameraReaderService.previewSurfaceProvider = preview.surfaceProvider
             provider?.unbindAll()
             val i = Intent(this, CameraReaderService::class.java).apply {
                 putExtra(CameraReaderService.EXTRA_LANG, languageCode())
