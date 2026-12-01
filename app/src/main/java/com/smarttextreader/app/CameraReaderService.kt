@@ -299,7 +299,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         active.set(false)
         try { camera?.unbindAll() } catch (_: Exception) {}
-        try { tess?.end() } catch (_: Exception) {}
+        try { tess?.recycle() } catch (_: Exception) {}
         tts?.stop()
         tts?.shutdown()
         if (wakeLock?.isHeld == true) wakeLock?.release()
