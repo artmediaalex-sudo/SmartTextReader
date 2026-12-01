@@ -43,7 +43,7 @@ class MainActivity : AppCompatActivity() {
     private var roiX = 50
     private var roiY = 50
     private var interval = 8
-    private var stable = 2
+    private var stable = 1
     private var voiceEngine: TextToSpeech? = null
     private var voiceList: List<Voice> = emptyList()
     private var voiceListReady = false
@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
         roiX = prefs.getInt("roi_x", 50).coerceIn(0, 100)
         roiY = prefs.getInt("roi_y", 50).coerceIn(0, 100)
         interval = prefs.getInt("interval", 8).coerceIn(3, 20)
-        stable = prefs.getInt("stable", 2).coerceIn(2, 5)
+        stable = 1
     }
 
     private fun save(key: String, value: Int) = prefs.edit().putInt(key, value).apply()
@@ -192,7 +192,7 @@ class MainActivity : AppCompatActivity() {
         slider(root, "Положение по горизонтали", roiX, 0, 100) { roiX = it; save("roi_x", it); overlay.invalidate() }
         slider(root, "Положение по вертикали", roiY, 0, 100) { roiY = it; save("roi_y", it); overlay.invalidate() }
         slider(root, "Интервал проверки (× 0,1 сек)", interval, 3, 20) { interval = it; save("interval", it) }
-        slider(root, "Подтверждений нового текста", stable, 2, 5) { stable = it; save("stable", it) }
+        slider(root, "Подтверждений нового текста", stable, 1, 5) { stable = it; save("stable", it) }
 
         root.addView(TextView(this).apply {
             text = "Закрепите телефон напротив экрана компьютера. Приложение распознаёт текст, переводит его и показывает только перевод поверх исходной области. Перевод озвучивается выбранным голосом."
