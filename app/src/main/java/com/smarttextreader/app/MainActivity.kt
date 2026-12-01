@@ -79,10 +79,11 @@ class MainActivity : AppCompatActivity() {
 
         preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
         overlay = RoiOverlay()
-        val cameraBox = FrameLayout(this).apply {
-            addView(preview, FrameLayout.LayoutParams(-1, -1))
-            addView(overlay, FrameLayout.LayoutParams(-1, -1))
-        }
+        val cameraBox = FrameLayout(this)
+        preview.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        overlay.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        cameraBox.addView(preview)
+        cameraBox.addView(overlay)
         root.addView(cameraBox, LinearLayout.LayoutParams(-1, dp(230)))
         status = TextView(this).apply {
             text = "Подготовка камеры…"
