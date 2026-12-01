@@ -468,7 +468,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         translationGeneration++
         cameraExecutor.shutdown()
         setupExecutor.shutdown()
-        try { tess?.end() } catch (_: Exception) {}
+        try { tess?.recycle() } catch (_: Exception) {}
         tess = null
         tts?.stop()
         tts?.shutdown()
