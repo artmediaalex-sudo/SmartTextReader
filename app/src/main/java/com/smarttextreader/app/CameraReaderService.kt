@@ -292,30 +292,14 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                 return
             }
             emptyCount = 0
-            if (now - lastOcrStatusAt > 2500L && candidateCount == 0) {
-                lastOcrStatusAt = now
-                notify("Найден текст: ${text.length} символов. Проверяю устойчивость распознавания…")
-            }
-            // OCR can return slightly different characters on adjacent frames.
-            // Treat near-identical frames as the same text instead of waiting forever
-            // for a byte-for-byte identical OCR result.
-            if (candidate.isNotEmpty() && textSimilarity(candidate, text) >= 0.82) {
-                candidateCount++
-            } else {
-                candidate = text
-                candidateCount = 1
-            }
-
-            if (candidateCount >= stable) {
-                if (lastRead.isBlank() || textSimilarity(lastRead, text) < 0.97) {
-                    lastRead = text
-                    notify("Текст стабилен (${candidateCount}/${stable}). Запускаю перевод…")
-                    translateText(text)
-                } else {
-                    notify("Текст стабилен. Перевод уже показан, жду новые строки…")
-                }
-            } else {
-                notify("Стабилизирую распознавание: ${candidateCount}/${stable}. Текст найден, готовлю перевод…")
+            // For video subtitles the OCR result changes from frame to frame.
+            // Do not wait for several identical frames: start translating immediately.
+            // Ignore only near-identical OCR repeats to avoid repeated speech.
+            candidate = text
+            candidateCount = 1
+            if (lastRead.isBlank() || textSimilarity(lastRead, text) < 0.94) {
+                lastRead = text
+                translateText(text)
             }
         } catch (e: Exception) {
             notify("Ошибка распознавания: " + (e.localizedMessage ?: e.javaClass.simpleName))
@@ -363,7 +347,6 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         if (sourceText == lastTranslationRequest) return
         lastTranslationRequest = sourceText
         val generation = ++translationGeneration
-        notify("Определяю язык текста…")
         val identifier = languageIdentifier ?: return
         identifier.identifyLanguage(sourceText)
             .addOnSuccessListener { detected ->
@@ -400,7 +383,6 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         val translator = Translation.getClient(
             TranslatorOptions.Builder().setSourceLanguage(sourceLanguage).setTargetLanguage(target).build()
         )
-        notify("Перевожу распознанный текст…")
         translator.translate(sourceText)
             .addOnSuccessListener { translated ->
                 publishTranslation(translated, generation)
@@ -419,7 +401,6 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         if (generation != translationGeneration || translated.isBlank()) return
         main.post {
             translationListener?.invoke(translated)
-            notify("Перевод готов. Озвучиваю…")
             enqueueSpeech(translated)
         }
     }
