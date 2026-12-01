@@ -296,20 +296,67 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                 lastOcrStatusAt = now
                 notify("Найден текст: ${text.length} символов. Проверяю устойчивость распознавания…")
             }
-            if (text == candidate) candidateCount++ else {
+            // OCR can return slightly different characters on adjacent frames.
+            // Treat near-identical frames as the same text instead of waiting forever
+            // for a byte-for-byte identical OCR result.
+            if (candidate.isNotEmpty() && textSimilarity(candidate, text) >= 0.82) {
+                candidateCount++
+            } else {
                 candidate = text
                 candidateCount = 1
             }
-            if (candidateCount >= stable && text != lastRead) {
-                lastRead = text
-                notify("Текст распознан (${text.length} символов). Определяю язык и перевожу…")
-                translateText(text)
+
+            if (candidateCount >= stable) {
+                if (lastRead.isBlank() || textSimilarity(lastRead, text) < 0.97) {
+                    lastRead = text
+                    notify("Текст стабилен (${candidateCount}/${stable}). Запускаю перевод…")
+                    translateText(text)
+                } else {
+                    notify("Текст стабилен. Перевод уже показан, жду новые строки…")
+                }
+            } else {
+                notify("Стабилизирую распознавание: ${candidateCount}/${stable}. Текст найден, готовлю перевод…")
             }
         } catch (e: Exception) {
             notify("Ошибка распознавания: " + (e.localizedMessage ?: e.javaClass.simpleName))
         } finally {
             image.close()
         }
+    }
+
+    // Normalized Levenshtein similarity: 1.0 means identical strings.
+    // Two rolling rows keep memory usage low for long screen captures.
+    private fun textSimilarity(first: String, second: String): Double {
+        if (first == second) return 1.0
+        if (first.isEmpty() || second.isEmpty()) return 0.0
+        val a = first.lowercase(Locale.ROOT)
+        val b = second.lowercase(Locale.ROOT)
+        val maxLength = maxOf(a.length, b.length)
+        if (kotlin.math.abs(a.length - b.length) > maxLength * 0.18) return 0.0
+
+        var shorter = a
+        var longer = b
+        if (shorter.length > longer.length) {
+            shorter = b
+            longer = a
+        }
+        var previous = IntArray(shorter.length + 1) { it }
+        var current = IntArray(shorter.length + 1)
+        for (i in 1..longer.length) {
+            current[0] = i
+            for (j in 1..shorter.length) {
+                val cost = if (longer[i - 1] == shorter[j - 1]) 0 else 1
+                current[j] = minOf(
+                    current[j - 1] + 1,
+                    previous[j] + 1,
+                    previous[j - 1] + cost
+                )
+            }
+            val swap = previous
+            previous = current
+            current = swap
+        }
+        return 1.0 - previous[shorter.length].toDouble() / maxLength
     }
 
     private fun translateText(sourceText: String) {
