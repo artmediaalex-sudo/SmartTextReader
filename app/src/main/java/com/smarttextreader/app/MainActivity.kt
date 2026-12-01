@@ -6,8 +6,12 @@ import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.media.AudioAttributes
-import android.speech.tts.TextToSpeech
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -26,10 +30,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlay: RoiOverlay
     private lateinit var status: TextView
     private lateinit var toggle: Button
+    private lateinit var voiceSpinner: Spinner
+    private lateinit var targetSpinner: Spinner
     private lateinit var prefs: android.content.SharedPreferences
     private var provider: ProcessCameraProvider? = null
     private var reading = false
     private var lang = 0
+    private var targetLang = "ru"
     private var speed = 5
     private var roiW = 90
     private var roiH = 48
@@ -37,7 +44,9 @@ class MainActivity : AppCompatActivity() {
     private var roiY = 50
     private var interval = 8
     private var stable = 2
-    private var testTts: TextToSpeech? = null
+    private var voiceEngine: TextToSpeech? = null
+    private var voiceList: List<Voice> = emptyList()
+    private var voiceListReady = false
 
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) bindPreview() else status.text = "Нужен доступ к камере"
@@ -50,13 +59,16 @@ class MainActivity : AppCompatActivity() {
         buildUi()
         reading = prefs.getBoolean("service_active", false)
         updateButton()
+        CameraReaderService.translationListener = { translated -> runOnUiThread { overlay.setTranslatedText(translated) } }
         if (reading) status.text = "Фоновое чтение уже работает"
         else if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) bindPreview()
         else cameraPermission.launch(Manifest.permission.CAMERA)
+        loadAvailableVoices()
     }
 
     private fun loadSettings() {
         lang = prefs.getInt("language", 0).coerceIn(0, 3)
+        targetLang = prefs.getString("target_language", "ru") ?: "ru"
         speed = prefs.getInt("speed", 5).coerceIn(0, 15)
         roiW = prefs.getInt("roi_w", 90).coerceIn(40, 100)
         roiH = prefs.getInt("roi_h", 48).coerceIn(20, 90)
@@ -84,11 +96,10 @@ class MainActivity : AppCompatActivity() {
         preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
         overlay = RoiOverlay()
         val cameraBox = FrameLayout(this)
-        preview.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        overlay.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-        cameraBox.addView(preview)
-        cameraBox.addView(overlay)
-        root.addView(cameraBox, LinearLayout.LayoutParams(-1, dp(230)))
+        cameraBox.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        cameraBox.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        root.addView(cameraBox, LinearLayout.LayoutParams(-1, dp(250)))
+
         status = TextView(this).apply {
             text = "Подготовка камеры…"
             textSize = 14f
@@ -96,7 +107,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, dp(8))
         }
         root.addView(status)
-
         toggle = Button(this).apply { text = "НАЧАТЬ ЧТЕНИЕ"; setOnClickListener { toggleService() } }
         root.addView(toggle, LinearLayout.LayoutParams(-1, dp(52)))
 
@@ -106,18 +116,46 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(-1, dp(48)))
 
         root.addView(label("Язык распознавания"))
-        val spinner = Spinner(this)
-        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+        val recognitionSpinner = Spinner(this)
+        recognitionSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
             listOf("Авто: УКР + РУС + ENG", "Українська", "Русский", "English"))
-        spinner.setSelection(lang, false)
-        spinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+        recognitionSpinner.setSelection(lang, false)
+        recognitionSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
             override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
                 lang = position
                 save("language", position)
             }
         }
-        root.addView(spinner)
+        root.addView(recognitionSpinner)
+
+        root.addView(label("Язык перевода"))
+        targetSpinner = Spinner(this)
+        targetSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("Русский", "Українська", "English"))
+        targetSpinner.setSelection(listOf("ru", "uk", "en").indexOf(targetLang).coerceAtLeast(0), false)
+        targetSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                targetLang = listOf("ru", "uk", "en")[position]
+                prefs.edit().putString("target_language", targetLang).apply()
+                loadAvailableVoices()
+            }
+        }
+        root.addView(targetSpinner)
+
+        root.addView(label("Голос озвучивания"))
+        voiceSpinner = Spinner(this)
+        voiceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Загрузка голосов Android…"))
+        voiceSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (voiceListReady && position in voiceList.indices) {
+                    prefs.edit().putString("voice_name", voiceList[position].name).apply()
+                }
+            }
+        }
+        root.addView(voiceSpinner)
 
         slider(root, "Скорость речи", speed, 0, 15) { speed = it; save("speed", it) }
         slider(root, "Ширина области", roiW, 40, 100) { roiW = it; save("roi_w", it); overlay.invalidate() }
@@ -128,7 +166,7 @@ class MainActivity : AppCompatActivity() {
         slider(root, "Подтверждений нового текста", stable, 2, 5) { stable = it; save("stable", it) }
 
         root.addView(TextView(this).apply {
-            text = "Закрепите телефон напротив экрана компьютера. Рамка показывает область поиска. После запуска приложение продолжит чтение в фоновой службе."
+            text = "Закрепите телефон напротив экрана компьютера. Приложение распознаёт текст, переводит его и показывает только перевод поверх исходной области. Перевод озвучивается выбранным голосом."
             textSize = 12f
             setTextColor(0xFFB8C4CC.toInt())
             setPadding(0, dp(8), 0, dp(8))
@@ -161,52 +199,74 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun testVoice() {
-        status.text = "Проверяю голосовой движок Android…"
-        val speakTest: (TextToSpeech) -> Unit = { engine ->
-            engine.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            val preferred = when (lang) {
-                1 -> Locale("uk", "UA")
-                2 -> Locale("ru", "RU")
-                3 -> Locale.US
-                else -> Locale.getDefault()
-            }
-            var languageResult = engine.setLanguage(preferred)
-            if (languageResult < TextToSpeech.LANG_AVAILABLE) languageResult = engine.setLanguage(Locale("ru", "RU"))
-            if (languageResult < TextToSpeech.LANG_AVAILABLE) languageResult = engine.setLanguage(Locale.US)
-            if (languageResult < TextToSpeech.LANG_AVAILABLE) {
-                status.text = "Голос для русского/украинского/английского не установлен. Откройте настройки Text-to-Speech Android и загрузите голос."
-                return@speakTest
-            }
-            engine.setSpeechRate(0.9f)
-            val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
-            val result = engine.speak("Проверка звука. Smart Text Reader готов читать текст.", TextToSpeech.QUEUE_FLUSH, params, "smart-reader-test")
-            status.text = if (result == TextToSpeech.SUCCESS) "Голосовой движок запущен. Если звука нет, проверьте громкость мультимедиа." else "Android не смог запустить озвучивание. Проверьте настройки Text-to-Speech."
-        }
-        if (testTts != null) {
-            speakTest(testTts!!)
-        } else {
-            testTts = TextToSpeech(this) { result ->
+    private fun loadAvailableVoices() {
+        voiceListReady = false
+        if (voiceEngine == null) {
+            voiceEngine = TextToSpeech(this) { result ->
                 runOnUiThread {
-                    val engine = testTts
-                    if (result == TextToSpeech.SUCCESS && engine != null) speakTest(engine)
-                    else status.text = "Не удалось запустить движок озвучивания Android."
+                    if (result == TextToSpeech.SUCCESS) populateVoices() else voiceSpinner.adapter =
+                        ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("TTS недоступен"))
                 }
             }
+        } else populateVoices()
+    }
+
+    private fun populateVoices() {
+        val engine = voiceEngine ?: return
+        val language = targetLang
+        voiceList = engine.voices
+            .filter { it.locale.language == language }
+            .sortedWith(compareBy<Voice>({ it.isNetworkConnectionRequired }, { -it.quality }, { it.name }))
+        if (voiceList.isEmpty()) {
+            voiceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                listOf("Нет голосов для выбранного языка"))
+            status.text = "Установите голос для выбранного языка в настройках Android → Преобразование текста в речь."
+            return
         }
+        voiceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            voiceList.map { voice ->
+                val gender = when {
+                    voice.name.contains("female", true) -> "женский"
+                    voice.name.contains("male", true) -> "мужской"
+                    else -> "голос"
+                }
+                "$gender · ${voice.locale.displayName} · ${voice.name}" +
+                    if (voice.isNetworkConnectionRequired) " · онлайн" else " · офлайн"
+            })
+        val saved = prefs.getString("voice_name", null)
+        val selected = voiceList.indexOfFirst { it.name == saved }.let { if (it >= 0) it else 0 }
+        voiceSpinner.setSelection(selected, false)
+        prefs.edit().putString("voice_name", voiceList[selected].name).apply()
+        voiceListReady = true
+    }
+
+    private fun testVoice() {
+        val engine = voiceEngine
+        if (engine == null) {
+            status.text = "Голосовой движок ещё загружается. Попробуйте через секунду."
+            loadAvailableVoices()
+            return
+        }
+        val voice = voiceList.getOrNull(voiceSpinner.selectedItemPosition)
+        if (voice != null) engine.voice = voice
+        engine.setAudioAttributes(AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+        engine.setSpeechRate(0.5f + speed * 0.1f)
+        val result = engine.speak("Проверка звука. Smart Text Reader готов читать перевод.", TextToSpeech.QUEUE_FLUSH, Bundle().apply {
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        }, "smart-reader-test")
+        status.text = if (result == TextToSpeech.SUCCESS) "Проверяю выбранный голос. Если звука нет, проверьте громкость мультимедиа." else "Android не смог запустить озвучивание. Проверьте Text-to-Speech."
     }
 
     private fun toggleService() {
         if (reading) {
             stopService(Intent(this, CameraReaderService::class.java).setAction(CameraReaderService.ACTION_STOP))
             CameraReaderService.previewSurfaceProvider = null
+            CameraReaderService.translationListener = null
             reading = false
             prefs.edit().putBoolean("service_active", false).apply()
+            overlay.setTranslatedText("")
             updateButton()
             bindPreview()
             status.text = "Чтение остановлено"
@@ -217,8 +277,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         try {
-            // The service takes over the camera but keeps this PreviewView surface alive.
             CameraReaderService.previewSurfaceProvider = preview.surfaceProvider
+            CameraReaderService.translationListener = { translated -> runOnUiThread { overlay.setTranslatedText(translated) } }
             provider?.unbindAll()
             val i = Intent(this, CameraReaderService::class.java).apply {
                 putExtra(CameraReaderService.EXTRA_LANG, languageCode())
@@ -229,12 +289,14 @@ class MainActivity : AppCompatActivity() {
                 putExtra(CameraReaderService.EXTRA_ROI_Y, roiY)
                 putExtra(CameraReaderService.EXTRA_INTERVAL, interval * 100L)
                 putExtra(CameraReaderService.EXTRA_STABLE, stable)
+                putExtra(CameraReaderService.EXTRA_TARGET_LANG, targetLang)
+                putExtra(CameraReaderService.EXTRA_VOICE, prefs.getString("voice_name", "") ?: "")
             }
             ContextCompat.startForegroundService(this, i)
             reading = true
             prefs.edit().putBoolean("service_active", true).apply()
             updateButton()
-            status.text = "Камера наблюдает за экраном. Текст читается по очереди."
+            status.text = "Распознавание и перевод запускаются…"
         } catch (e: Exception) {
             status.text = "Не удалось запустить службу: " + e.localizedMessage
             bindPreview()
@@ -261,7 +323,7 @@ class MainActivity : AppCompatActivity() {
                 useCase.setSurfaceProvider(preview.surfaceProvider)
                 provider?.unbindAll()
                 provider?.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, useCase)
-                status.text = "Камера готова. Настройте рамку и запустите чтение."
+                status.text = "Камера готова. Настройте область текста и язык перевода."
             } catch (e: Exception) {
                 status.text = "Ошибка камеры: " + e.localizedMessage
             }
@@ -273,25 +335,39 @@ class MainActivity : AppCompatActivity() {
         if (::toggle.isInitialized) {
             reading = prefs.getBoolean("service_active", reading)
             updateButton()
+            CameraReaderService.translationListener = { translated -> runOnUiThread { overlay.setTranslatedText(translated) } }
         }
     }
 
     override fun onDestroy() {
         if (!reading) provider?.unbindAll()
-        testTts?.stop()
-        testTts?.shutdown()
-        testTts = null
+        CameraReaderService.translationListener = null
+        voiceEngine?.stop()
+        voiceEngine?.shutdown()
+        voiceEngine = null
         super.onDestroy()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private inner class RoiOverlay : View(this@MainActivity) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFF55E39B.toInt()
             style = Paint.Style.STROKE
             strokeWidth = dp(2).toFloat()
         }
+        private val backgroundPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xED101820.toInt() }
+        private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFFFFF.toInt()
+            textSize = dp(19).toFloat()
+        }
+        @Volatile private var translatedText = ""
+
+        fun setTranslatedText(value: String) {
+            translatedText = value
+            postInvalidate()
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val w = width * roiW / 100f
@@ -300,7 +376,22 @@ class MainActivity : AppCompatActivity() {
             val cy = height * roiY / 100f
             val l = (cx - w / 2f).coerceIn(0f, (width - w).coerceAtLeast(0f))
             val t = (cy - h / 2f).coerceIn(0f, (height - h).coerceAtLeast(0f))
-            canvas.drawRect(l, t, l + w, t + h, paint)
+            val r = l + w
+            val b = t + h
+            canvas.drawRect(l, t, r, b, borderPaint)
+            val text = translatedText
+            if (text.isBlank()) return
+            canvas.drawRect(l, t, r, b, backgroundPaint)
+            val padding = dp(12)
+            val layout = StaticLayout.Builder.obtain(text, 0, text.length, textPaint, (w - padding * 2).toInt().coerceAtLeast(dp(40)))
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(dp(2).toFloat(), 1.0f)
+                .build()
+            canvas.save()
+            canvas.clipRect(l, t, r, b)
+            canvas.translate(l + padding, t + padding)
+            layout.draw(canvas)
+            canvas.restore()
         }
     }
 }
