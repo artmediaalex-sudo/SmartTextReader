@@ -8,7 +8,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.AudioAttributes
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -23,6 +25,14 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.nl.languageid.LanguageIdentification
+import com.google.mlkit.nl.languageid.LanguageIdentifier
+import com.google.mlkit.nl.translate.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.net.HttpURLConnection
@@ -43,7 +53,10 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         const val EXTRA_ROI_Y = "roi_y"
         const val EXTRA_INTERVAL = "scan_interval"
         const val EXTRA_STABLE = "stable_frames"
+        const val EXTRA_TARGET_LANG = "target_language"
+        const val EXTRA_VOICE = "voice_name"
         @Volatile var previewSurfaceProvider: Preview.SurfaceProvider? = null
+        @Volatile var translationListener: ((String) -> Unit)? = null
         private const val CHANNEL = "smart_reader"
         private const val NOTIFICATION = 7412
     }
@@ -57,13 +70,15 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
     private var speaking = false
     private var tess: TessBaseAPI? = null
     private var camera: ProcessCameraProvider? = null
+    private var languageIdentifier: LanguageIdentifier? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastFrame = 0L
     private var candidate = ""
     private var candidateCount = 0
     private var emptyCount = 0
     private var lastRead = ""
-    private var lastQueued = ""
+    private var lastTranslationRequest = ""
+    private var translationGeneration = 0
     private var roiW = 90
     private var roiH = 48
     private var roiX = 50
@@ -71,12 +86,14 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
     private var interval = 800L
     private var stable = 2
     private var lang = "ukr+rus+eng"
+    private var targetLanguage = "ru"
+    private var selectedVoiceName = ""
     private var rate = 1f
-    private var analyzerErrorReported = false
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        languageIdentifier = LanguageIdentification.getClient()
         tts = TextToSpeech(this, this)
     }
 
@@ -94,6 +111,8 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         roiY = intent?.getIntExtra(EXTRA_ROI_Y, roiY)?.coerceIn(0, 100) ?: roiY
         interval = intent?.getLongExtra(EXTRA_INTERVAL, interval)?.coerceIn(300L, 2000L) ?: interval
         stable = intent?.getIntExtra(EXTRA_STABLE, stable)?.coerceIn(2, 5) ?: stable
+        targetLanguage = intent?.getStringExtra(EXTRA_TARGET_LANG) ?: targetLanguage
+        selectedVoiceName = intent?.getStringExtra(EXTRA_VOICE) ?: selectedVoiceName
 
         startAsForeground()
         getSharedPreferences("reader_settings", MODE_PRIVATE).edit().putBoolean("service_active", true).apply()
@@ -117,7 +136,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         val n = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Smart Text Reader работает")
-            .setContentText("Ожидание нового текста на экране")
+            .setContentText("Ожидание текста для перевода")
             .setOngoing(true)
             .addAction(android.R.drawable.ic_media_pause, "Остановить", pending)
             .build()
@@ -137,7 +156,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
 
     private fun prepareOcr() {
         try {
-            notify("Первый запуск: загружаю языковые модели OCR. Это может занять несколько минут.")
+            notify("Загружаю языковые модели распознавания…")
             val dir = File(filesDir, "tesseract")
             val data = File(dir, "tessdata")
             if (!data.exists() && !data.mkdirs()) error("Не удалось создать каталог OCR")
@@ -156,7 +175,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
             val api = TessBaseAPI()
             if (!api.init(dir.absolutePath, lang)) error("OCR не смог загрузить языки")
             tess = api
-            notify("Языковые модели готовы. Запускаю камеру…")
+            notify("Распознавание готово. Подключаю перевод…")
             startCamera()
         } catch (e: Exception) {
             notify("Ошибка OCR: " + (e.localizedMessage ?: "проверьте интернет"))
@@ -173,19 +192,16 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                 analysis.setAnalyzer(executor) { analyze(it) }
-
-                // Bind both use cases: the preview stays live while frames are analysed.
                 val previewUseCase = Preview.Builder().build()
-                previewSurfaceProvider?.let { surface -> previewUseCase.setSurfaceProvider(surface) }
-
-                camera?.unbindAll()
                 val surface = previewSurfaceProvider
+                if (surface != null) previewUseCase.setSurfaceProvider(surface)
+                camera?.unbindAll()
                 if (surface != null) {
                     camera?.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase, analysis)
-                    notify("Камера активна. Изображение и распознавание работают.")
+                    notify("Камера активна. Перевожу текст на экран.")
                 } else {
                     camera?.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
-                    notify("Распознавание активно. Для просмотра откройте приложение снова.")
+                    notify("Распознавание активно.")
                 }
             } catch (e: Exception) {
                 notify("Ошибка камеры: " + (e.localizedMessage ?: "неизвестно"))
@@ -225,7 +241,8 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                     candidate = ""
                     candidateCount = 0
                     lastRead = ""
-                    lastQueued = ""
+                    lastTranslationRequest = ""
+                    translationListener?.let { listener -> main.post { listener("") } }
                 }
                 return
             }
@@ -236,24 +253,78 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
             }
             if (candidateCount >= stable && text != lastRead) {
                 lastRead = text
-                enqueue(text)
-                notify("Новый текст найден. Читаю по очереди.")
+                translateText(text)
             }
         } catch (e: Exception) {
-            if (!analyzerErrorReported) {
-                analyzerErrorReported = true
-                notify("Ошибка распознавания: " + (e.localizedMessage ?: e.javaClass.simpleName))
-            }
+            notify("Ошибка распознавания: " + (e.localizedMessage ?: e.javaClass.simpleName))
         } finally {
             image.close()
         }
     }
 
-    private fun enqueue(text: String) {
+    private fun translateText(sourceText: String) {
+        if (sourceText == lastTranslationRequest) return
+        lastTranslationRequest = sourceText
+        val generation = ++translationGeneration
+        notify("Определяю язык текста…")
+        val identifier = languageIdentifier ?: return
+        identifier.identifyLanguage(sourceText)
+            .addOnSuccessListener { detected ->
+                if (generation != translationGeneration) return@addOnSuccessListener
+                val sourceLanguage = TranslateLanguage.fromLanguageTag(detected)
+                val target = when (targetLanguage) {
+                    "uk" -> TranslateLanguage.UKRAINIAN
+                    "en" -> TranslateLanguage.ENGLISH
+                    else -> TranslateLanguage.RUSSIAN
+                }
+                if (sourceLanguage == null) {
+                    notify("Не удалось определить язык текста. Попробуйте выбрать язык распознавания вручную.")
+                    return@addOnSuccessListener
+                }
+                if (sourceLanguage == target) {
+                    publishTranslation(sourceText, generation)
+                    return@addOnSuccessListener
+                }
+                val options = TranslatorOptions.Builder()
+                    .setSourceLanguage(sourceLanguage)
+                    .setTargetLanguage(target)
+                    .build()
+                val translator = Translation.getClient(options)
+                notify("Перевожу на " + when (targetLanguage) { "uk" -> "украинский"; "en" -> "английский"; else -> "русский" } + "…")
+                translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
+                    .continueWithTask { task ->
+                        if (!task.isSuccessful) throw task.exception ?: IllegalStateException("Не удалось загрузить языковую модель")
+                        translator.translate(sourceText)
+                    }
+                    .addOnSuccessListener { translated ->
+                        publishTranslation(translated, generation)
+                        translator.close()
+                    }
+                    .addOnFailureListener { error ->
+                        translator.close()
+                        if (generation == translationGeneration) {
+                            notify("Ошибка перевода: " + (error.localizedMessage ?: "проверьте интернет"))
+                        }
+                    }
+            }
+            .addOnFailureListener { error ->
+                if (generation == translationGeneration) notify("Не удалось определить язык: " + (error.localizedMessage ?: "ошибка"))
+            }
+    }
+
+    private fun publishTranslation(translated: String, generation: Int) {
+        if (generation != translationGeneration || translated.isBlank()) return
+        main.post {
+            translationListener?.invoke(translated)
+            notify("Перевод готов. Озвучиваю…")
+            enqueueSpeech(translated)
+        }
+    }
+
+    private fun enqueueSpeech(text: String) {
         synchronized(queue) {
-            if (text == lastQueued || queue.size >= 30) return
+            if (queue.lastOrNull() == text || queue.size >= 30) return
             queue.addLast(text)
-            lastQueued = text
         }
         speakNext()
     }
@@ -264,19 +335,28 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                 if (!ttsReady || speaking || queue.isEmpty()) null
                 else queue.removeFirst().also { speaking = true }
             } ?: return@post
-            val detectedLocale = when {
-                next.any { it in "іїєґІЇЄҐ" } -> Locale("uk", "UA")
-                next.any { it in 'А'..'я' || it == 'Ё' || it == 'ё' } -> Locale("ru", "RU")
-                else -> Locale.US
+            val locale = when (targetLanguage) {
+                "uk" -> Locale("uk", "UA")
+                "en" -> Locale.US
+                else -> Locale("ru", "RU")
             }
-            val languageStatus = tts?.setLanguage(detectedLocale)
-            if (languageStatus == TextToSpeech.LANG_MISSING_DATA || languageStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
-                tts?.setLanguage(Locale.getDefault())
+            val selected = tts?.voices?.firstOrNull { it.name == selectedVoiceName }
+            if (selected != null) {
+                tts?.voice = selected
+            } else {
+                val languageStatus = tts?.setLanguage(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
+                if (languageStatus < TextToSpeech.LANG_AVAILABLE) {
+                    synchronized(queue) { speaking = false }
+                    notify("Нет установленного голоса для выбранного языка. Установите его в настройках Android.")
+                    return@post
+                }
             }
-            val result = tts?.speak(next, TextToSpeech.QUEUE_ADD, null, "reader-" + System.currentTimeMillis())
-            if (result == TextToSpeech.ERROR) {
+            val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+            val id = "translated-" + System.currentTimeMillis()
+            val result = tts?.speak(next, TextToSpeech.QUEUE_ADD, params, id)
+            if (result != TextToSpeech.SUCCESS) {
                 synchronized(queue) { speaking = false }
-                notify("Ошибка синтеза речи. Проверьте голосовые службы Android.")
+                notify("Не удалось запустить озвучивание перевода. Проверьте голосовой движок.")
                 speakNext()
             }
         }
@@ -284,34 +364,42 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
 
     override fun onInit(result: Int) {
         if (result != TextToSpeech.SUCCESS) {
-            notify("Не удалось запустить синтез речи. Проверьте движок Text-to-Speech в настройках Android.")
+            notify("Не удалось запустить синтез речи Android.")
             return
         }
         ttsReady = true
+        tts?.setAudioAttributes(AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
         tts?.setSpeechRate(rate)
-        val initialLocale = when (lang) {
-            "ukr" -> Locale("uk", "UA")
-            "rus" -> Locale("ru", "RU")
-            "eng" -> Locale.US
-            else -> Locale.getDefault()
+        val locale = when (targetLanguage) {
+            "uk" -> Locale("uk", "UA")
+            "en" -> Locale.US
+            else -> Locale("ru", "RU")
         }
-        val languageStatus = tts?.setLanguage(initialLocale) ?: TextToSpeech.LANG_NOT_SUPPORTED
-        if (languageStatus == TextToSpeech.LANG_MISSING_DATA || languageStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
-            tts?.setLanguage(Locale("ru", "RU"))
-            notify("Голос для выбранного языка не найден. Использую доступный русский голос.")
-        } else {
-            notify("Голосовой движок готов. Жду текст для чтения.")
-        }
+        val selected = tts?.voices?.firstOrNull { it.name == selectedVoiceName }
+        if (selected != null) tts?.voice = selected else tts?.setLanguage(locale)
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
                 main.post { synchronized(queue) { speaking = false }; speakNext() }
             }
-            @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                main.post { synchronized(queue) { speaking = false }; speakNext() }
+                main.post {
+                    synchronized(queue) { speaking = false }
+                    notify("Ошибка произношения перевода. Проверьте установленный голос.")
+                    speakNext()
+                }
+            }
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                main.post {
+                    synchronized(queue) { speaking = false }
+                    notify("Ошибка TTS, код $errorCode.")
+                    speakNext()
+                }
             }
         })
+        notify("Голосовой движок готов. Жду перевод.")
         speakNext()
     }
 
@@ -319,7 +407,7 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
         main.post {
             val n = NotificationCompat.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("Smart Text Reader работает")
+                .setContentTitle("Smart Text Reader")
                 .setContentText(message.take(110))
                 .setOngoing(true)
                 .build()
@@ -329,16 +417,20 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
 
     private fun stopReader() {
         active.set(false)
+        translationGeneration++
         synchronized(queue) { queue.clear(); speaking = false }
         tts?.stop()
+        translationListener?.invoke("")
         getSharedPreferences("reader_settings", MODE_PRIVATE).edit().putBoolean("service_active", false).apply()
         stopSelf()
     }
 
     override fun onDestroy() {
         active.set(false)
+        translationGeneration++
         try { camera?.unbindAll() } catch (_: Exception) {}
         try { tess?.recycle() } catch (_: Exception) {}
+        try { languageIdentifier?.close() } catch (_: Exception) {}
         tts?.stop()
         tts?.shutdown()
         if (wakeLock?.isHeld == true) wakeLock?.release()
