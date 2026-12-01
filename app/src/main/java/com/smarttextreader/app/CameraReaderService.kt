@@ -75,6 +75,8 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
     private var languageIdentifier: LanguageIdentifier? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastFrame = 0L
+    private var analyzedFrames = 0
+    private var lastOcrStatusAt = 0L
     private var candidate = ""
     private var candidateCount = 0
     private var emptyCount = 0
@@ -253,6 +255,8 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
             val now = System.currentTimeMillis()
             if (now - lastFrame < interval) return
             lastFrame = now
+            analyzedFrames++
+            if (analyzedFrames == 1) notify("Камера получает изображение. Проверяю текст в выбранной области…")
             var bitmap = image.toBitmap()
             if (image.imageInfo.rotationDegrees != 0) {
                 val matrix = Matrix().apply { postRotate(image.imageInfo.rotationDegrees.toFloat()) }
@@ -274,6 +278,10 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
             }
             if (text.length < 2) {
                 emptyCount++
+                if (now - lastOcrStatusAt > 3500L) {
+                    lastOcrStatusAt = now
+                    notify("Камера работает, но текст не найден. Расширьте зелёную область и наведите её на строки текста.")
+                }
                 if (emptyCount >= 3) {
                     candidate = ""
                     candidateCount = 0
@@ -284,12 +292,17 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                 return
             }
             emptyCount = 0
+            if (now - lastOcrStatusAt > 2500L && candidateCount == 0) {
+                lastOcrStatusAt = now
+                notify("Найден текст: ${text.length} символов. Проверяю устойчивость распознавания…")
+            }
             if (text == candidate) candidateCount++ else {
                 candidate = text
                 candidateCount = 1
             }
             if (candidateCount >= stable && text != lastRead) {
                 lastRead = text
+                notify("Текст распознан (${text.length} символов). Определяю язык и перевожу…")
                 translateText(text)
             }
         } catch (e: Exception) {
@@ -329,7 +342,10 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                 translateWithSource(sourceText, sourceLanguage, target, generation)
             }
             .addOnFailureListener { error ->
-                if (generation == translationGeneration) notify("Не удалось определить язык: " + (error.localizedMessage ?: "ошибка"))
+                if (generation == translationGeneration) {
+                    lastTranslationRequest = ""
+                    notify("Не удалось определить язык: " + (error.localizedMessage ?: "ошибка") + ". Повторю попытку при следующем кадре.")
+                }
             }
     }
 
@@ -345,7 +361,10 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
             }
             .addOnFailureListener { error ->
                 translator.close()
-                if (generation == translationGeneration) notify("Ошибка перевода: " + (error.localizedMessage ?: "не удалось перевести текст"))
+                if (generation == translationGeneration) {
+                    lastTranslationRequest = ""
+                    notify("Ошибка перевода: " + (error.localizedMessage ?: "не удалось перевести текст") + ". Повторю попытку при следующем распознавании.")
+                }
             }
     }
 
@@ -414,8 +433,18 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
             "en" -> Locale.US
             else -> Locale("ru", "RU")
         }
-        val selected = tts?.voices?.firstOrNull { it.name == selectedVoiceName }
-        if (selected != null) tts?.voice = selected else tts?.setLanguage(locale)
+        val selected = tts?.voices?.firstOrNull { it.name == selectedVoiceName && it.locale.language == targetLanguage }
+        if (selected != null) {
+            tts?.voice = selected
+            notify("Голос готов: ${selected.name}")
+        } else {
+            val languageStatus = tts?.setLanguage(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
+            if (languageStatus < TextToSpeech.LANG_AVAILABLE) {
+                notify("Нет установленного голоса для выбранного языка. Нажмите «Установить голоса Android» и загрузите язык.")
+            } else {
+                notify("Голосовой движок готов. Жду перевод.")
+            }
+        }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) {
@@ -436,7 +465,6 @@ class CameraReaderService : LifecycleService(), TextToSpeech.OnInitListener {
                 }
             }
         })
-        notify("Голосовой движок готов. Жду перевод.")
         speakNext()
     }
 
