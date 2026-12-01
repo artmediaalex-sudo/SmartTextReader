@@ -54,16 +54,35 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        hideSystemBars()
         prefs = getSharedPreferences("reader_settings", MODE_PRIVATE)
         loadSettings()
         buildUi()
         reading = prefs.getBoolean("service_active", false)
         updateButton()
         CameraReaderService.translationListener = { translated -> runOnUiThread { overlay.setTranslatedText(translated) } }
+        CameraReaderService.statusListener = { message -> runOnUiThread { status.text = message } }
         if (reading) status.text = "Фоновое чтение уже работает"
         else if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) bindPreview()
         else cameraPermission.launch(Manifest.permission.CAMERA)
         loadAvailableVoices()
+    }
+
+    private fun hideSystemBars() {
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        )
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
     }
 
     private fun loadSettings() {
@@ -264,6 +283,7 @@ class MainActivity : AppCompatActivity() {
             stopService(Intent(this, CameraReaderService::class.java).setAction(CameraReaderService.ACTION_STOP))
             CameraReaderService.previewSurfaceProvider = null
             CameraReaderService.translationListener = null
+            CameraReaderService.statusListener = null
             reading = false
             prefs.edit().putBoolean("service_active", false).apply()
             overlay.setTranslatedText("")
@@ -279,6 +299,7 @@ class MainActivity : AppCompatActivity() {
         try {
             CameraReaderService.previewSurfaceProvider = preview.surfaceProvider
             CameraReaderService.translationListener = { translated -> runOnUiThread { overlay.setTranslatedText(translated) } }
+            CameraReaderService.statusListener = { message -> runOnUiThread { status.text = message } }
             provider?.unbindAll()
             val i = Intent(this, CameraReaderService::class.java).apply {
                 putExtra(CameraReaderService.EXTRA_LANG, languageCode())
@@ -336,12 +357,16 @@ class MainActivity : AppCompatActivity() {
             reading = prefs.getBoolean("service_active", reading)
             updateButton()
             CameraReaderService.translationListener = { translated -> runOnUiThread { overlay.setTranslatedText(translated) } }
+            CameraReaderService.statusListener = { message -> runOnUiThread { status.text = message } }
         }
     }
 
     override fun onDestroy() {
         if (!reading) provider?.unbindAll()
-        CameraReaderService.translationListener = null
+        if (!reading) {
+            CameraReaderService.translationListener = null
+            CameraReaderService.statusListener = null
+        }
         voiceEngine?.stop()
         voiceEngine?.shutdown()
         voiceEngine = null
